@@ -48,6 +48,15 @@ if (DATABASE_URL) {
     connectionString: DATABASE_URL,
     max: Number(process.env.PG_POOL_MAX) || 10,
     ssl: useSsl ? { rejectUnauthorized: false } : false,
+    // من غير timeout الاتصال بيعلّق للأبد لو قاعدة البيانات متوقفة (Supabase pause) — ويمنع السيرفر من الفتح.
+    connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS) || 10000,
+    idleTimeoutMillis: 30000,
+    keepAlive: true,
+  });
+
+  // أخطاء الاتصالات الخاملة (زي انتهاء اتصال من الـ pooler) ما تطفّش السيرفر.
+  pool.on("error", (err) => {
+    console.error("[db] خطأ في اتصال خاملة بـ PostgreSQL (تم تجاهله):", err.message || err);
   });
 
   function toParams(sql, params) {
@@ -174,16 +183,45 @@ if (DATABASE_URL) {
     await run("UPDATE categories SET icon = ? WHERE name_ar = ? AND icon = ?", ["🛠️", "صيانة اجهزة منزلية", "🧺"]);
   }
 
-  const ready = init().catch((err) => {
-    console.error("[db] فشل الاتصال بـ PostgreSQL:", err.message);
-    throw err;
+  let dbReady = false;
+  let dbLastError = null;
+  let readyResolve;
+  const ready = new Promise((resolve) => {
+    readyResolve = resolve;
   });
+
+  function getDbStatus() {
+    return { mode: "postgres", ready: dbReady, error: dbLastError };
+  }
+
+  const RETRY_DELAY_MS = Number(process.env.DB_INIT_RETRY_MS) || 15000;
+
+  // إعادة محاولة تلقائية في الخلفية: لو Supabase كانت متوقفة مؤقتًا (Pause) السيرفر
+  // يفضل شغال ويشتغل بمجرد ما قاعدة البيانات ترجع — من غير إعادة Deploy يدوية.
+  async function initWithRetry() {
+    let attempt = 0;
+    while (!dbReady) {
+      attempt += 1;
+      try {
+        await init();
+        dbReady = true;
+        dbLastError = null;
+        console.log(`[db] PostgreSQL جاهزة (بعد ${attempt} محاولة)`);
+        readyResolve();
+      } catch (err) {
+        dbLastError = (err && err.code) || "db_init_error";
+        console.error(`[db] فشل الاتصال بـ PostgreSQL (محاولة ${attempt}):`, err.message || err);
+        await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+      }
+    }
+  }
+  initWithRetry();
 
   function close() {
     return pool.end();
   }
 
-  module.exports = { mode: "postgres", db, run, get, all, getSetting, setSetting, ready, close };
+  module.exports = { mode: "postgres", db, run, get, all, getSetting, setSetting, ready, getDbStatus, close };
 } else {
   // ---------------------------------------------------------------
   // وضع SQLite — التطوير المحلي (node:sqlite، مفيش npm install)
@@ -555,5 +593,16 @@ if (DATABASE_URL) {
     return Promise.resolve();
   }
 
-  module.exports = { mode: "sqlite", db, run, get, all, getSetting, setSetting, ready, close };
+  module.exports = {
+    mode: "sqlite",
+    db,
+    run,
+    get,
+    all,
+    getSetting,
+    setSetting,
+    ready,
+    getDbStatus: () => ({ mode: "sqlite", ready: true, error: null }),
+    close,
+  };
 }

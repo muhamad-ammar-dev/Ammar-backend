@@ -182,9 +182,13 @@ const server = http.createServer(async (req, res) => {
   const query = Object.fromEntries(url.searchParams);
 
   if (req.method === "GET" && url.pathname === "/health") {
+    const dbStatus = db.getDbStatus ? db.getDbStatus() : { ready: true, mode: db.mode, error: null };
     return sendJson(res, 200, {
       status: "ok",
       time: new Date().toISOString(),
+      db_ready: dbStatus.ready,
+      db_mode: dbStatus.mode,
+      ...(dbStatus.error ? { db_error: dbStatus.error } : {}),
       fcm_configured: fcm.configured,
       firebase_project: firebaseConfig.projectId || null,
     });
@@ -226,6 +230,13 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // لو قاعدة البيانات لسه بتتجهّز (مثلاً بعد Restart أو Pause على Supabase) نرد بسرعة 503
+  // بدل ما الطلب يعلّق لحد ما يحصل timeout — و/health والصفحات العامة تفضل شغالة.
+  if (db.mode === "postgres" && db.getDbStatus && !db.getDbStatus().ready) {
+    res.setHeader("Retry-After", "5");
+    return sendJson(res, 503, { error: "database_initializing" });
+  }
+
   const match = routes.find((r) => r.method === req.method && r.pattern.test(url.pathname));
   if (!match) {
     return sendJson(res, 404, { error: "not_found", path: url.pathname });
@@ -243,33 +254,33 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// في وضع PostgreSQL لازم نتأكد إن الاتصال تم والـ schema جاهزة قبل ما
-// نستقبل أي طلب — لو الـ DB مش متاحة نفضّل نفشل فورًا (fail fast).
+// نبدأ الاستماع فورًا (بدون انتظار قاعدة البيانات) عشان Render health check ينجح
+// و/health والصفحات العامة تفضل شغالة حتى لو قاعدة البيانات متوقفة مؤقتًا.
+server.listen(PORT, () => {
+  console.log(`🚀 utlob-sanaii-api شغال على http://localhost:${PORT}`);
+  console.log(`   جرّب: curl http://localhost:${PORT}/health`);
+  console.log(`   WebSocket تتبع لحظي على ws://localhost:${PORT}/ws`);
+  const email = firebaseConfig.clientEmail || "-";
+  console.log(`   [fcm] ${firebaseConfig.privateKey ? "متظبط ✅" : "مش متظبط ❌"} | project=${firebaseConfig.projectId || "-"} | email=${email}`);
+});
+
 db.ready
   .then(async () => {
-    if (db.mode === "postgres") {
-      console.log(`   قاعدة البيانات: PostgreSQL (${db.mode})`);
-    } else {
-      console.log(`   قاعدة البيانات: SQLite (وضع التطوير) — حطّ DATABASE_URL للإنتاج`);
-    }
-    // حساب مراجعة Google Play (اختياري — بيشتغل بس لو REVIEW_PHONE/REVIEW_OTP متظبطين)
+    console.log(`   قاعدة البيانات: ${db.mode === "postgres" ? "PostgreSQL" : "SQLite"} (${db.mode})`);
+    // حساب مراجعة Google Play (اختياري — بيشتغل بس لو REVIEW_EMAIL/REVIEW_OTP متظبطين)
     try {
       await auth.ensureReviewAccount();
     } catch (err) {
       console.error("[review] تعذّر تجهيز حساب المراجعة:", err.message || err);
     }
-    server.listen(PORT, () => {
-      console.log(`🚀 utlob-sanaii-api شغال على http://localhost:${PORT}`);
-      console.log(`   جرّب: curl http://localhost:${PORT}/health`);
-      console.log(`   WebSocket تتبع لحظي على ws://localhost:${PORT}/ws`);
-      const email = firebaseConfig.clientEmail || "-";
-      console.log(`   [fcm] ${firebaseConfig.privateKey ? "متظبط ✅" : "مش متظبط ❌"} | project=${firebaseConfig.projectId || "-"} | email=${email}`);
-    });
   })
   .catch((err) => {
-    console.error("فشل تشغيل السيرفر:", err.message || err);
-    process.exit(1);
+    console.error("فشل تهيئة قاعدة البيانات:", err.message || err);
   });
+
+process.on("unhandledRejection", (err) => {
+  console.error("[unhandledRejection]", (err && err.stack) || err);
+});
 
 // ---------------------------------------------------------------
 // تنظيف دوري: الحسابات اللي طلب صاحبها حذفها وعدّى عليها 30 يوم
